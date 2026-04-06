@@ -12,6 +12,10 @@ CREATE TABLE IF NOT EXISTS videos (
     canal TEXT,
     duracion_segundos INTEGER,
     idioma_original TEXT,
+    publicado TEXT,
+    thumbnail TEXT,
+    text_preview TEXT,
+    source TEXT DEFAULT 'youresume',
     fecha_procesado DATETIME DEFAULT CURRENT_TIMESTAMP,
     estado TEXT DEFAULT 'pending',
     error_msg TEXT,
@@ -23,11 +27,24 @@ CREATE TABLE IF NOT EXISTS videos (
 );
 """
 
+MIGRATIONS = {
+    "publicado": "ALTER TABLE videos ADD COLUMN publicado TEXT",
+    "thumbnail": "ALTER TABLE videos ADD COLUMN thumbnail TEXT",
+    "text_preview": "ALTER TABLE videos ADD COLUMN text_preview TEXT",
+    "source": "ALTER TABLE videos ADD COLUMN source TEXT DEFAULT 'youresume'",
+}
+
 
 def init_db(db_path: str) -> None:
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(db_path) as connection:
         connection.execute(SCHEMA)
+        existing_columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(videos)").fetchall()
+        }
+        for column, ddl in MIGRATIONS.items():
+            if column not in existing_columns:
+                connection.execute(ddl)
         connection.commit()
 
 
@@ -47,11 +64,13 @@ def upsert_video(db_path: str, payload: dict) -> None:
             """
             INSERT INTO videos (
                 youtube_url, youtube_id, titulo, canal, duracion_segundos,
-                idioma_original, estado, error_msg, joplin_folder_id,
+                idioma_original, publicado, thumbnail, text_preview, source,
+                estado, error_msg, joplin_folder_id,
                 tiene_traduccion, transcripcion_limpia, resumen, traduccion_es
             ) VALUES (
                 :youtube_url, :youtube_id, :titulo, :canal, :duracion_segundos,
-                :idioma_original, :estado, :error_msg, :joplin_folder_id,
+                :idioma_original, :publicado, :thumbnail, :text_preview, :source,
+                :estado, :error_msg, :joplin_folder_id,
                 :tiene_traduccion, :transcripcion_limpia, :resumen, :traduccion_es
             )
             ON CONFLICT(youtube_id) DO UPDATE SET
@@ -60,6 +79,10 @@ def upsert_video(db_path: str, payload: dict) -> None:
                 canal=excluded.canal,
                 duracion_segundos=excluded.duracion_segundos,
                 idioma_original=excluded.idioma_original,
+                publicado=excluded.publicado,
+                thumbnail=excluded.thumbnail,
+                text_preview=excluded.text_preview,
+                source=excluded.source,
                 estado=excluded.estado,
                 error_msg=excluded.error_msg,
                 joplin_folder_id=excluded.joplin_folder_id,
@@ -76,6 +99,10 @@ def upsert_video(db_path: str, payload: dict) -> None:
                 "canal": payload.get("canal"),
                 "duracion_segundos": payload.get("duracion_segundos"),
                 "idioma_original": payload.get("idioma_original"),
+                "publicado": payload.get("publicado"),
+                "thumbnail": payload.get("thumbnail"),
+                "text_preview": payload.get("text_preview"),
+                "source": payload.get("source", "youresume"),
                 "estado": payload.get("estado", "pending"),
                 "error_msg": payload.get("error_msg"),
                 "joplin_folder_id": payload.get("joplin_folder_id"),
@@ -121,3 +148,24 @@ def list_videos(db_path: str, limit: int = 50, offset: int = 0, channel: str | N
     with get_connection(db_path) as connection:
         rows = connection.execute(query, params).fetchall()
         return [dict(row) for row in rows]
+
+
+def count_videos(db_path: str) -> int:
+    with get_connection(db_path) as connection:
+        row = connection.execute("SELECT COUNT(*) FROM videos").fetchone()
+        return int(row[0]) if row else 0
+
+
+def mark_incomplete_videos_as_interrupted(db_path: str) -> int:
+    with get_connection(db_path) as connection:
+        cursor = connection.execute(
+            """
+            UPDATE videos
+            SET estado = 'error',
+                error_msg = 'Proceso interrumpido por reinicio o parada del servicio',
+                fecha_procesado = CURRENT_TIMESTAMP
+            WHERE estado IN ('pending', 'processing')
+            """
+        )
+        connection.commit()
+        return int(cursor.rowcount or 0)

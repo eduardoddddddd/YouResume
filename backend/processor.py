@@ -1,5 +1,6 @@
 import logging
 import re
+import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -33,6 +34,9 @@ class YouResumeProcessor:
                 "canal": metadata.get("canal"),
                 "duracion_segundos": metadata.get("duracion_segundos"),
                 "idioma_original": metadata.get("idioma_original"),
+                "publicado": metadata.get("publicado"),
+                "thumbnail": metadata.get("thumbnail"),
+                "text_preview": metadata.get("text_preview"),
                 "estado": "pending",
             },
         )
@@ -59,7 +63,7 @@ class YouResumeProcessor:
         return [url]
 
     def fetch_metadata(self, url: str) -> dict:
-        with YoutubeDL({"quiet": True, "skip_download": True}) as ydl:
+        with YoutubeDL(self._ydl_base_opts(skip_download=True)) as ydl:
             info = ydl.extract_info(url, download=False)
 
         return {
@@ -69,11 +73,15 @@ class YouResumeProcessor:
             "canal": info.get("channel") or info.get("uploader"),
             "duracion_segundos": info.get("duration"),
             "idioma_original": self._pick_language(info),
+            "publicado": info.get("upload_date"),
+            "thumbnail": info.get("thumbnail"),
+            "text_preview": None,
         }
 
     def process_url(self, url: str) -> dict:
         metadata = self.fetch_metadata(url)
         record = get_video(self.settings.db_path, metadata["youtube_id"]) or {}
+        log.info("Procesando %s (%s)", metadata.get("titulo") or metadata["youtube_id"], metadata["youtube_id"])
 
         upsert_video(
             self.settings.db_path,
@@ -86,21 +94,29 @@ class YouResumeProcessor:
                 "resumen": record.get("resumen"),
                 "traduccion_es": record.get("traduccion_es"),
                 "tiene_traduccion": record.get("tiene_traduccion"),
+                "source": record.get("source", "youresume"),
             },
         )
 
         try:
+            log.info("Fase subtitulos: %s", metadata["youtube_id"])
             transcript_raw = self.download_transcript(metadata["youtube_url"], metadata["youtube_id"])
+            log.info("Subtitulos extraidos: %s caracteres para %s", len(transcript_raw), metadata["youtube_id"])
             llm_client = OpenRouterClient(
                 api_key=self.settings.openrouter_api_key,
                 model=self.settings.openrouter_model,
             )
-            clean_transcript = llm_client.clean_transcript(transcript_raw)
-            summary = llm_client.summarize(clean_transcript)
-            translated = None
-            language = metadata.get("idioma_original") or ""
-            if language and not language.startswith("es"):
-                translated = llm_client.translate_to_spanish(clean_transcript)
+            log.info("Fase analisis LLM unico: %s", metadata["youtube_id"])
+            analysis = llm_client.analyze_video(
+                title=metadata.get("titulo") or metadata["youtube_id"],
+                channel=metadata.get("canal") or "",
+                language=metadata.get("idioma_original") or "",
+                transcript=transcript_raw,
+                youtube_id=metadata["youtube_id"],
+            )
+            clean_transcript = analysis["clean_transcript"]
+            summary = analysis["summary"]
+            translated = analysis["translation_es"]
 
             joplin_client = JoplinClient(
                 base_url=self.settings.joplin_api_url,
@@ -109,6 +125,7 @@ class YouResumeProcessor:
             )
             folder_title = self._safe_folder_title(metadata.get("titulo") or metadata["youtube_id"])
             folder_id = joplin_client.ensure_video_folder(folder_title)
+            log.info("Fase Joplin: %s", metadata["youtube_id"])
             joplin_client.upsert_note(folder_id, "Transcripcion", clean_transcript)
             joplin_client.upsert_note(folder_id, "Resumen", summary)
             if translated:
@@ -123,8 +140,11 @@ class YouResumeProcessor:
                 "resumen": summary,
                 "traduccion_es": translated,
                 "tiene_traduccion": bool(translated),
+                "text_preview": clean_transcript[:280] + ("..." if len(clean_transcript) > 280 else ""),
+                "source": "youresume",
             }
             upsert_video(self.settings.db_path, final_record)
+            log.info("Procesado completado: %s", metadata["youtube_id"])
             return final_record
         except Exception as exc:
             log.exception("Error procesando YouResume")
@@ -135,6 +155,7 @@ class YouResumeProcessor:
                     "estado": "error",
                     "error_msg": str(exc),
                     "tiene_traduccion": False,
+                    "source": record.get("source", "youresume"),
                 },
             )
             raise
@@ -143,51 +164,91 @@ class YouResumeProcessor:
         with TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
             output_template = str(tmp_path / "%(id)s.%(ext)s")
-            with YoutubeDL({"quiet": True, "skip_download": True}) as ydl:
+            with YoutubeDL(self._ydl_base_opts(skip_download=True)) as ydl:
                 info = ydl.extract_info(url, download=False)
             subtitles = info.get("subtitles") or {}
             automatic_captions = info.get("automatic_captions") or {}
-            preferred_lang = self._pick_download_language(subtitles, automatic_captions)
-            ydl_opts = {
-                "quiet": True,
-                "skip_download": True,
-                "subtitlesformat": "vtt",
-                "subtitleslangs": [preferred_lang],
-                "outtmpl": output_template,
-            }
-            if preferred_lang in subtitles:
-                ydl_opts["writesubtitles"] = True
-                ydl_opts["writeautomaticsub"] = False
-            else:
-                ydl_opts["writesubtitles"] = False
-                ydl_opts["writeautomaticsub"] = True
-            with YoutubeDL(ydl_opts) as ydl:
-                ydl.download([url])
+            attempts = []
+            for lang, use_auto in self._build_download_candidates(
+                subtitles, automatic_captions, info.get("language")
+            ):
+                for existing in tmp_path.glob(f"{youtube_id}*.vtt"):
+                    existing.unlink(missing_ok=True)
 
-            vtt_files = sorted(tmp_path.glob(f"{youtube_id}*.vtt"))
-            if not vtt_files:
-                raise RuntimeError("No se han podido extraer subtitulos VTT")
-            raw_vtt = vtt_files[0].read_text(encoding="utf-8", errors="ignore")
-            return self._parse_vtt(raw_vtt)
+                ydl_opts = {
+                    **self._ydl_base_opts(skip_download=True),
+                    "subtitlesformat": "vtt",
+                    "subtitleslangs": [lang],
+                    "outtmpl": output_template,
+                    "writesubtitles": not use_auto,
+                    "writeautomaticsub": use_auto,
+                }
+                try:
+                    with YoutubeDL(ydl_opts) as ydl:
+                        ydl.download([url])
+                    vtt_files = sorted(tmp_path.glob(f"{youtube_id}*.vtt"))
+                    if not vtt_files:
+                        attempts.append(f"{lang}:{'auto' if use_auto else 'manual'} -> sin fichero")
+                        continue
+                    raw_vtt = vtt_files[0].read_text(encoding="utf-8", errors="ignore")
+                    parsed = self._parse_vtt(raw_vtt)
+                    if parsed.strip():
+                        return parsed
+                    attempts.append(f"{lang}:{'auto' if use_auto else 'manual'} -> sin texto")
+                except Exception as exc:
+                    attempts.append(f"{lang}:{'auto' if use_auto else 'manual'} -> {exc}")
+
+            raise RuntimeError(
+                "No se han podido extraer subtitulos utilizables. Intentos: "
+                + " | ".join(attempts[:8])
+            )
 
     def _pick_language(self, info: dict[str, Any]) -> str | None:
-        subtitle_sources = info.get("subtitles") or info.get("automatic_captions") or {}
-        if subtitle_sources:
-            return next(iter(subtitle_sources.keys()))
+        subtitle_sources = info.get("subtitles") or {}
+        automatic_captions = info.get("automatic_captions") or {}
+        candidates = list(subtitle_sources.keys()) + list(automatic_captions.keys())
+        for preferred in ("es", "es-ES", "es-419", "en", "en-US", "en-GB"):
+            if preferred in candidates:
+                return preferred
+        if candidates:
+            return candidates[0]
         return info.get("language")
 
-    def _pick_download_language(self, subtitles: dict[str, Any], automatic_captions: dict[str, Any]) -> str:
-        for candidate in ("es", "en"):
-            if candidate in subtitles:
-                return candidate
-        if subtitles:
-            return next(iter(subtitles.keys()))
-        for candidate in ("es", "en"):
-            if candidate in automatic_captions:
-                return candidate
-        if automatic_captions:
-            return next(iter(automatic_captions.keys()))
-        raise RuntimeError("No hay subtitulos disponibles para este video")
+    def _build_download_candidates(
+        self,
+        subtitles: dict[str, Any],
+        automatic_captions: dict[str, Any],
+        original_language: str | None,
+    ) -> list[tuple[str, bool]]:
+        candidates: list[tuple[str, bool]] = []
+        preferred = []
+        if original_language:
+            preferred.append(original_language)
+            if "-" in original_language:
+                preferred.append(original_language.split("-", 1)[0])
+        preferred.extend(["es", "en"])
+
+        seen: set[tuple[str, bool]] = set()
+        for lang in preferred:
+            if lang in subtitles and (lang, False) not in seen:
+                seen.add((lang, False))
+                candidates.append((lang, False))
+            if lang in automatic_captions and (lang, True) not in seen:
+                seen.add((lang, True))
+                candidates.append((lang, True))
+
+        for lang in subtitles:
+            if (lang, False) not in seen:
+                seen.add((lang, False))
+                candidates.append((lang, False))
+        for lang in automatic_captions:
+            if (lang, True) not in seen:
+                seen.add((lang, True))
+                candidates.append((lang, True))
+
+        if not candidates:
+            raise RuntimeError("No hay subtitulos disponibles para este video")
+        return candidates
 
     def _parse_vtt(self, raw_text: str) -> str:
         lines = []
@@ -207,3 +268,15 @@ class YouResumeProcessor:
     def _safe_folder_title(self, title: str) -> str:
         title = re.sub(r"[\\/:*?\"<>|]+", " ", title).strip()
         return title[:120] or "Video sin titulo"
+
+    def _ydl_base_opts(self, skip_download: bool) -> dict[str, Any]:
+        opts: dict[str, Any] = {
+            "quiet": True,
+            "skip_download": skip_download,
+            "noprogress": True,
+            "remote_components": ["ejs:github"],
+        }
+        node_path = shutil.which("node")
+        if node_path:
+            opts["js_runtimes"] = {"node": {"path": node_path}}
+        return opts
