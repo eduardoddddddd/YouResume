@@ -112,6 +112,9 @@ html,body{height:100%;background:var(--bg);color:var(--text);font-family:'Outfit
     <div class="top-right">
       <input id="url-input" class="top-input" type="url" placeholder="Pega una URL de YouTube para procesar">
       <button id="process-btn" class="top-btn">Procesar</button>
+      <div class="top-divider"></div>
+      <input id="model-input" class="top-input" type="text" placeholder="Modelo OpenRouter (ej: qwen/qwen-plus)" style="width:230px" title="Literal exacto del modelo en OpenRouter">
+      <button id="set-model-btn" class="top-btn">&#10003; Modelo</button>
       <button id="refresh-btn" class="top-btn">Actualizar</button>
       <div id="action-status"></div>
     </div>
@@ -381,6 +384,8 @@ $("search-box").addEventListener("input", event => {
   state.search = event.target.value || "";
   applyFilters();
 });
+$("set-model-btn").addEventListener("click", setModel);
+$("model-input").addEventListener("keydown", e => { if(e.key==="Enter") setModel(); });
 $("refresh-btn").addEventListener("click", loadLibrary);
 $("process-btn").addEventListener("click", processUrl);
 $("url-input").addEventListener("keydown", event => {
@@ -398,8 +403,27 @@ function setTab(tab){
   renderDetail();
 }
 
+async function setModel(){
+  const input = $("model-input");
+  const model = input.value.trim();
+  if(!model){ setActionStatus("Escribe un modelo primero", "error"); return; }
+  try {
+    const r = await fetch(`${apiBase()}/model`, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({model})});
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.detail || "Error");
+    input.value = "";
+    input.placeholder = model;
+    setActionStatus("Modelo activo: " + model, "ok");
+  } catch(e) { setActionStatus(e.message, "error"); }
+}
+
+async function loadCurrentModel(){
+  try { const r = await fetch(`${apiBase()}/model`); const d = await r.json(); if(d.model) $("model-input").placeholder = d.model; } catch(e){}
+}
+
 (async function boot(){
   try{
+    await loadCurrentModel();
     await loadLibrary();
   }catch(error){
     $("empty-state").innerHTML = `<div class="empty-title">Error cargando biblioteca</div><div class="empty-sub">${esc(error.message || "Error desconocido")}</div>`;
